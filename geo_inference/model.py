@@ -2,6 +2,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from rasterio.windows import Window
+from rasterio.enums import Resampling
 from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 
 DEVICE_CHOICES = ("auto", "cuda", "mps", "cpu")
@@ -86,14 +87,27 @@ def predict_batch(model, pixel_values, tile_size, device):
 
 def iter_predict_raster(src, model, processor, args, device):
     h, w = src.height, src.width
-    tile, stride = args.tile_size, args.tile_size - args.overlap
-    if stride <= 0:
-        raise ValueError("--overlap must be smaller than --tile-size")
-    coords = [(x, y, min(tile, w-x), min(tile, h-y))
-              for y in starts(h, tile, stride) for x in starts(w, tile, stride)]
+    tile = args.tile_size
+    target_resolution = getattr(args, "training_resolution_m", 0.10)
+    units = (src.crs.linear_units or "").lower()
+    xres, yres = abs(src.res[0]), abs(src.res[1])
+    source_resolution = (xres + yres) / 2.0
+    scale = target_resolution / source_resolution
+    source_tile = max(1, round(tile * scale))
+    source_overlap = round(args.overlap * scale)
+    source_stride = source_tile - source_overlap
+    xs = starts(w, source_tile, source_stride)
+    ys = starts(h, source_tile, source_stride)
+    coords = [(x, y, min(source_tile, w - x), min(source_tile, h - y)) for y in ys for x in xs]
     prob_sum = np.zeros((h, w), dtype=np.float32)
     weight_sum = np.zeros((h, w), dtype=np.float32)
-    one = np.maximum(np.hanning(tile + 2)[1:-1].astype(np.float32), 0.05)
+    # Blend weights live in source-raster pixel coordinates, not model-input
+    # coordinates. source_tile can differ from tile when the source imagery
+    # resolution differs from the model's training resolution.
+    one = np.maximum(
+        np.hanning(source_tile + 2)[1:-1].astype(np.float32),
+        0.05,
+    )
     weights = np.outer(one, one)
     print(f"  {len(coords)} tiles to infer")
     finalized = 0
@@ -101,17 +115,15 @@ def iter_predict_raster(src, model, processor, args, device):
         batch = coords[off:off + args.batch_size]
         tensors = []
         for x, y, ww, hh in batch:
-            rgb = to_rgb(src.read(window=Window(x, y, ww, hh)))
-            if ww != tile or hh != tile:
-                pad = np.zeros((tile, tile, 3), dtype=np.uint8)
-                pad[:hh, :ww] = rgb
-                rgb = pad
+            data = src.read(indexes=[1, 2, 3], window=Window(x, y, ww, hh), out_shape=(3, tile, tile), resampling=Resampling.bilinear)
+            rgb = to_rgb(data)
             tensors.append(tensor_for(processor, rgb))
         probs = predict_batch(model, torch.stack(tensors), tile, device)
         for prob, (x, y, ww, hh) in zip(probs, batch):
+            prob_source = F.interpolate(torch.from_numpy(prob)[None, None], size=(hh, ww), mode="bilinear", align_corners=False)[0, 0].numpy()
             wt = weights[:hh, :ww]
-            prob_sum[y:y+hh, x:x+ww] += prob[:hh, :ww] * wt
-            weight_sum[y:y+hh, x:x+ww] += wt
+            prob_sum[y:y + hh, x:x + ww] += prob_source * wt
+            weight_sum[y:y + hh, x:x + ww] += wt
         done = min(off + len(batch), len(coords))
         print(f"\r  Inference {done}/{len(coords)}", end="", flush=True)
         final_y = coords[done][1] if done < len(coords) else h

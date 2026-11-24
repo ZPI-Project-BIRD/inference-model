@@ -30,6 +30,8 @@ def parse_args():
     p.add_argument("--save-mask", action="store_true")
     p.add_argument("--clip-bbox", type=float, nargs=4, metavar=("MIN_LON", "MIN_LAT", "MAX_LON", "MAX_LAT"),
                    help="Only detect inside this EPSG:4326 lon/lat rectangle (e.g. a project area).")
+    p.add_argument("--training-resolution-m", type=float, default=0.10, 
+                   help="Model training ground resolution in metres per pixel.")
     return p.parse_args()
 
 def iter_tiffs(path):

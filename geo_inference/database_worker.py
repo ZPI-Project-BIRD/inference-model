@@ -42,10 +42,25 @@ MINIO_BUCKET = os.getenv("MINIO_SOURCE_BUCKET", "features")
 MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() in {"1", "true", "yes"}
 MODEL_DIR = Path(required_env("MODEL_DIR"))
 RESULTS_DIR = Path(os.getenv("RESULTS_DIR", "results/database-worker")).expanduser()
-DEVICE_SETTING = os.getenv("MODEL_DEVICE", "auto")
+DEVICE_SETTING = os.getenv("DEVICE_SETTING", "auto")
 POLL_SECONDS = max(1.0, float(os.getenv("JOB_POLL_SECONDS", "3")))
 MODEL_IDLE_TIMEOUT = max(0.0, float(os.getenv("MODEL_IDLE_TIMEOUT", "120")))
+PROJECT_DEDUPLICATION_ENABLED = os.getenv("PROJECT_DEDUPLICATION_ENABLED", "false").lower() in {"1", "true", "yes"}
+PROJECT_DEDUPLICATION_DRY_RUN = os.getenv("PROJECT_DEDUPLICATION_DRY_RUN", "true").lower() in {"1", "true", "yes"}
 
+def deduplicate_project(project_id: str | None) -> None:
+    if not PROJECT_DEDUPLICATION_ENABLED or not project_id:
+        return
+    try:
+        from .project_deduplicator import deduplicate_project
+        apply_changes = not PROJECT_DEDUPLICATION_DRY_RUN
+        log.info(
+            "Checking project-level deduplication for project=%s (apply=%s)",
+            project_id, apply_changes,
+        )
+        deduplicate_project(project_id, apply=apply_changes)
+    except Exception:
+        log.exception("Project deduplication failed for project=%s", project_id)
 
 def safe_name(value: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", value).strip("._") or "item"
@@ -93,7 +108,7 @@ def claim_next_job() -> dict[str, Any] | None:
             JOIN geoportal.features AS f ON f.id = j.feature_id
             WHERE f.downloaded_at IS NOT NULL
               AND (
-                j.status IN ('0_PENDING', '3_FAILED')
+                j.status = '0_PENDING'
                 OR (
                     j.status = '1_STARTED'
                     AND j.started_at < NOW() - INTERVAL '30 minutes'
@@ -167,37 +182,65 @@ class DetectionStream:
         self.job_id = job_id
         self.count = 0
         self.conn = psycopg.connect(DATABASE_URL, autocommit=True)
+        self.previous_ids: list[Any] = []
+        self.inserted_ids: list[Any] = []
+        self.finished = False
 
     def __enter__(self) -> "DetectionStream":
-        self.conn.execute(
-            "DELETE FROM geoportal.detections WHERE recognition_job_id = %s",
-            (self.job_id,),
-        )
+        # Keep the previous successful result until this attempt completes.
+        self.previous_ids = [
+            row[0] for row in self.conn.execute(
+                "SELECT id FROM geoportal.detections WHERE recognition_job_id = %s",
+                (self.job_id,),
+            ).fetchall()
+        ]
         return self
 
-    def __exit__(self, *exc: Any) -> None:
-        self.conn.close()
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        try:
+            if not self.finished and self.inserted_ids:
+                # A failed/incomplete attempt must not leave partial detections.
+                self.conn.execute(
+                    "DELETE FROM geoportal.detections WHERE id = ANY(%s)",
+                    (self.inserted_ids,),
+                )
+        except Exception:
+            log.exception(
+                "Could not clean up partial detections for job %s", self.job_id
+            )
+        finally:
+            self.conn.close()
 
     def add(self, features: list[dict[str, Any]]) -> None:
         coordinates = geometry_coordinates(features)
         if not coordinates:
             return
-        self.conn.execute(
+        row = self.conn.execute(
             """INSERT INTO geoportal.detections (recognition_job_id, bounds)
-               VALUES (%s, %s)""",
+               VALUES (%s, %s)
+               RETURNING id""",
             (self.job_id, Jsonb(coordinates)),
-        )
+        ).fetchone()
+        self.inserted_ids.append(row[0])
         self.count += len(coordinates)
         log.info("[DEBUG] Job %s: persisted %d new geometries (total %d)",
                  self.job_id, len(coordinates), self.count)
 
     def finish(self) -> None:
-        self.conn.execute(
-            """UPDATE geoportal.recognition_jobs
-               SET status = '2_FINISHED', finished_at = NOW(), error = NULL
-               WHERE id = %s""",
-            (self.job_id,),
-        )
+        # Replace old detections and mark the job finished atomically.
+        with self.conn.transaction():
+            if self.previous_ids:
+                self.conn.execute(
+                    "DELETE FROM geoportal.detections WHERE id = ANY(%s)",
+                    (self.previous_ids,),
+                )
+            self.conn.execute(
+                """UPDATE geoportal.recognition_jobs
+                   SET status = '2_FINISHED', finished_at = NOW(), error = NULL
+                   WHERE id = %s""",
+                (self.job_id,),
+            )
+        self.finished = True
 
 
 def write_json(coordinates: list[Any], json_path: Path) -> None:
@@ -373,6 +416,7 @@ def main() -> None:
             log.info("Claimed job %s", job["id"])
             try:
                 process_job_with_cpu_fallback(job, model_state, device, minio)
+                deduplicate_project(job.get("project_id"))
             except Exception as exc:
                 log.exception("Recognition job %s failed", job["id"])
                 try:

@@ -18,6 +18,7 @@ from .geometry_rectangle import (
 )
 from .geometry_paper import regularize_polygon
 from .outputs import save_quicklook, save_results_json
+from rasterio.enums import Resampling
 
 
 class _BuildingExtractor:
@@ -134,19 +135,19 @@ class _ClippedSource:
         self.src, self.window = src, window
         self.height, self.width = int(window.height), int(window.width)
         self.crs = src.crs
+        self.res = src.res
         self.transform = src.window_transform(window)
         self.profile = src.profile.copy()
         self.profile.update(height=self.height, width=self.width, transform=self.transform)
         for key in ("blockxsize", "blockysize", "tiled"):
             self.profile.pop(key, None)
 
-    def read(self, window=None):
+    def read(self, indexes=None, window=None, out_shape=None, resampling=Resampling.nearest, **kwargs):
         if window is None:
-            return self.src.read(window=self.window)
-        return self.src.read(window=Window(
-            self.window.col_off + window.col_off, self.window.row_off + window.row_off,
-            window.width, window.height,
-        ))
+            source_window = self.window
+        else:
+            source_window = Window(self.window.col_off + window.col_off, self.window.row_off + window.row_off, window.width, window.height)
+        return self.src.read(indexes=indexes, window=source_window, out_shape=out_shape, resampling=resampling, **kwargs)
 
 
 def _clip_to_area(src, clip_area):
@@ -276,14 +277,30 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
     mask = prob >= args.threshold
     print(f"[DEBUG] Mask: {int(np.count_nonzero(mask))}/{mask.size} positive pixels", flush=True)
     if getattr(args, "save_probability", False):
-        prof = profile.copy()
-        prof.update(count=1, dtype="float32", nodata=None, compress="deflate")
+        prof = src.profile.copy()
+        prof.update(driver="GTiff", count=1, dtype="float32", compress="deflate", photometric="MINISBLACK")
+        prof.pop("photometric", None)
         with rasterio.open(args.output / f"{path.stem}_probability.tif", "w", **prof) as dst:
             dst.write(prob.astype(np.float32), 1)
     if getattr(args, "save_mask", False):
         prof = profile.copy()
-        prof.update(count=1, dtype="uint8", nodata=0, compress="deflate")
-        with rasterio.open(args.output / f"{path.stem}_mask.tif", "w", **prof) as dst:
+        prof.update(
+            driver="GTiff",
+            count=1,
+            dtype="uint8",
+            nodata=0,
+            compress="deflate",
+        )
+
+        # Remove photometric metadata inherited from the RGB source TIFF
+        prof.pop("photometric", None)
+        prof.pop("PHOTOMETRIC", None)
+
+        with rasterio.open(
+            args.output / f"{path.stem}_mask.tif",
+            "w",
+            **prof,
+        ) as dst:
             dst.write(mask.astype(np.uint8), 1)
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -292,6 +309,13 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
 
     import geopandas as gpd
     out = args.output / f"{path.stem}_buildings.gpkg"
+    if not building_feats:
+        print(
+            "[DEBUG] No buildings detected. "
+            "Skipping GeoPackage creation and returning an empty result.",
+            flush=True,
+        )
+        return [], crs
     gdf = gpd.GeoDataFrame(building_feats, geometry="geometry", crs=crs)
     gdf.to_file(out, layer="buildings", driver="GPKG")
     if rectangle_feats:
