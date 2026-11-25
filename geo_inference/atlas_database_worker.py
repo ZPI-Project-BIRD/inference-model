@@ -56,6 +56,8 @@ MINIO_SECRET_KEY = env_required("MINIO_SECRET_KEY", "test")
 MINIO_BUCKET = os.getenv("MINIO_SOURCE_BUCKET", "features")
 MINIO_SECURE = env_flag("MINIO_SECURE")
 MODEL_DIR = Path(env_required("MODEL_DIR"))
+LANDCOVER_MODEL_DIR = Path(os.environ["LANDCOVER_MODEL_DIR"]) if os.getenv("LANDCOVER_MODEL_DIR") else None
+LANDCOVER_ROWS_PER_INSERT = max(1, env_int("LANDCOVER_ROWS_PER_INSERT", "1000"))
 RESULTS_DIR = Path(os.getenv("RESULTS_DIR", "results/project-atlas-worker")).expanduser()
 DEVICE_SETTING = os.getenv("DEVICE_SETTING", "auto")
 POLL_SECONDS = max(1.0, env_float("JOB_POLL_SECONDS", "3"))
@@ -90,6 +92,26 @@ def make_model_options(output_dir: Path) -> SimpleNamespace:
         save_mask=env_flag("MODEL_SAVE_MASK"),
         training_resolution_m=env_float("MODEL_TRAINING_RESOLUTION_M", "0.10"),
     )
+
+
+def make_landcover_options() -> dict[str, Any]:
+    road_cut = os.getenv("LANDCOVER_ROAD_CUT", "forest").strip().lower()
+    return {
+        "tile_size": env_int("LANDCOVER_TILE_SIZE", "512"),
+        "overlap": env_int("LANDCOVER_OVERLAP", "128"),
+        "batch_size": env_int("LANDCOVER_BATCH_SIZE", "8"),
+        "min_area_m2": env_float("LANDCOVER_MIN_AREA_M2", "200"),
+        "simplify_m": env_float("LANDCOVER_SIMPLIFY_M", "1.0"),
+        "absorb_roads": not env_flag("LANDCOVER_KEEP_ROAD_GAPS"),
+        "area_smooth_m": env_float("LANDCOVER_AREA_SMOOTH_M", "3.0"),
+        "area_upsample": env_int("LANDCOVER_AREA_UPSAMPLE", "2"),
+        "smooth_m": env_float("LANDCOVER_ROAD_SMOOTH_M", "3.0"),
+        "spur_m": env_float("LANDCOVER_SPUR_M", "10"),
+        "gap_m": env_float("LANDCOVER_GAP_M", "15"),
+        "min_length_m": env_float("LANDCOVER_MIN_ROAD_LENGTH_M", "20"),
+        "cut_roads_from": () if road_cut in ("", "none") else tuple(road_cut.split("+")),
+        "road_cut_margin_m": env_float("LANDCOVER_ROAD_CUT_MARGIN_M", "0"),
+    }
 
 
 def fetch_project_area(project_id: str):
@@ -173,12 +195,24 @@ def claim_next_project() -> dict[str, Any] | None:
     return None
 
 
+def _present(features: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [f for f in features if f.get("geometry") is not None and not f["geometry"].is_empty]
+
+
 def geometry_coordinates(features: list[dict[str, Any]]) -> list[Any]:
-    return [
-        f["geometry"].__geo_interface__["coordinates"]
-        for f in features
-        if f.get("geometry") is not None and not f["geometry"].is_empty
-    ]
+    return [f["geometry"].__geo_interface__["coordinates"] for f in _present(features)]
+
+
+def typed_bounds(kind: str, features: list[dict[str, Any]]) -> dict[str, Any]:
+    present = _present(features)
+    bounds: dict[str, Any] = {"type": kind,
+                              "coordinates": [f["geometry"].__geo_interface__["coordinates"] for f in present]}
+    if kind == "road":
+        bounds["width_m"] = [
+            round(float(f["width_m"]), 2) if f.get("width_m") is not None and f["width_m"] == f["width_m"] else None
+            for f in present
+        ]
+    return bounds
 
 
 class ProjectDetectionStream:
@@ -188,26 +222,33 @@ class ProjectDetectionStream:
         self.canonical_job_id = canonical_job_id
         self.inserted_ids: list[Any] = []
         self.count = 0
+        self.counts: dict[str, int] = {}
         self.finished = False
         self.conn = psycopg.connect(DATABASE_URL, autocommit=True)
 
     def __enter__(self):
         return self
 
-    def add(self, features: list[dict[str, Any]]) -> None:
-        coords = geometry_coordinates(features)
-        if not coords:
+    def add(self, features: list[dict[str, Any]], kind: str = "building") -> None:
+        bounds = typed_bounds(kind, features)
+        if not bounds["coordinates"]:
             return
         row = self.conn.execute(
             "INSERT INTO geoportal.detections (recognition_job_id, bounds) VALUES (%s, %s) RETURNING id",
-            (self.canonical_job_id, Jsonb(coords)),
+            (self.canonical_job_id, Jsonb(bounds)),
         ).fetchone()
         self.inserted_ids.append(row[0])
-        self.count += len(coords)
+        n = len(bounds["coordinates"])
+        self.count += n
+        self.counts[kind] = self.counts.get(kind, 0) + n
         log.info(
-            "Project %s: streamed %d detections (total %d) to canonical job %s",
-            self.project_id, len(coords), self.count, self.canonical_job_id,
+            "Project %s: streamed %d %s detections (total %d) to canonical job %s",
+            self.project_id, n, kind, self.count, self.canonical_job_id,
         )
+
+    def add_landcover(self, kind: str, features: list[dict[str, Any]]) -> None:
+        for start in range(0, len(features), LANDCOVER_ROWS_PER_INSERT):
+            self.add(features[start:start + LANDCOVER_ROWS_PER_INSERT], kind)
 
     def finish(self) -> None:
         with self.conn.transaction():
@@ -244,7 +285,7 @@ def mark_project_failed(project_id: str, message: str) -> None:
         )
 
 
-def process_project(project: dict[str, Any], model, processor, device, minio: Minio) -> None:
+def process_project(project: dict[str, Any], model, processor, device, minio: Minio, landcover=None) -> None:
     project_id = project["project_id"]
     tiles = project["tiles"]
     project_area = fetch_project_area(project_id)
@@ -268,27 +309,42 @@ def process_project(project: dict[str, Any], model, processor, device, minio: Mi
             raise ValueError(f"Canonical source tile {canonical_path.name} has no CRS")
         log.info("Project %s: all %d source tiles downloaded; building atlas", project_id, len(paths))
         with ProjectDetectionStream(project_id, project["job_ids"], project["canonical_job_id"]) as stream:
-            features, _, atlas_info = process_project_atlas(
+            features, _, atlas_info, landcover_layers = process_project_atlas(
                 list(paths.values()), project_area, model, processor, make_model_options(output_dir),
                 device, atlas_path, on_detections=stream.add, storage_crs=storage_crs,
+                landcover=landcover, landcover_options=make_landcover_options() if landcover else None,
+                on_landcover=stream.add_landcover,
             )
             json_path = output_dir / "detections.json"
             temporary_json = json_path.with_suffix(".json.tmp")
+            rows = [typed_bounds("building", features)]
+            rows += [typed_bounds(kind, feats) for kind, feats in landcover_layers.items()]
             temporary_json.write_text(
-                json.dumps(geometry_coordinates(features), ensure_ascii=False, separators=(",", ":")),
+                json.dumps([r for r in rows if r["coordinates"]], ensure_ascii=False, separators=(",", ":")),
                 encoding="utf-8",
             )
             temporary_json.replace(json_path)
             stream.finish()
+        counts = dict(stream.counts)
     log.info(
-        "Project %s complete: %d tiles, %d detections; canonical job=%s; atlas=%s (%dx%d, %.4fm)",
-        project_id, len(paths), len(features), project["canonical_job_id"],
+        "Project %s complete: %d tiles, detections %s; canonical job=%s; atlas=%s (%dx%d, %.4fm)",
+        project_id, len(paths), counts or {"building": 0}, project["canonical_job_id"],
         atlas_path, atlas_info["width"], atlas_info["height"], atlas_info["resolution_m"],
     )
 
 
+def load_models(state: dict[str, Any], device) -> None:
+    state["model"], state["processor"] = load_model(MODEL_DIR, device)
+    if LANDCOVER_MODEL_DIR is not None:
+        from .landcover import load_landcover_model
+
+        state["landcover"] = load_landcover_model(LANDCOVER_MODEL_DIR, device)
+        log.info("Land-cover model loaded from %s (%.2f m/px)", LANDCOVER_MODEL_DIR, state["landcover"].resolution_m)
+    state["device"] = device
+
+
 def release_model(state: dict[str, Any]) -> None:
-    state.update(model=None, processor=None)
+    state.update(model=None, processor=None, landcover=None)
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -309,7 +365,11 @@ def main() -> None:
     if not all(tables):
         raise RuntimeError("Required geoportal project/job/feature tables are missing")
     preferred_device = resolve_device(DEVICE_SETTING)
-    state = {"model": None, "processor": None, "device": preferred_device}
+    state = {"model": None, "processor": None, "landcover": None, "device": preferred_device}
+    if LANDCOVER_MODEL_DIR is None:
+        log.info("LANDCOVER_MODEL_DIR not set: detecting buildings only")
+    elif not (LANDCOVER_MODEL_DIR / "config.json").exists():
+        raise RuntimeError(f"LANDCOVER_MODEL_DIR {LANDCOVER_MODEL_DIR} has no config.json; use the saved best_model directory")
     log.info(
         "Project-atlas worker polling every %.1fs; it waits for every project tile "
         "to have downloaded_at and exactly one recognition job",
@@ -336,19 +396,19 @@ def main() -> None:
             )
             try:
                 if state["model"] is None:
-                    state["model"], state["processor"] = load_model(MODEL_DIR, preferred_device)
-                    state["device"] = preferred_device
+                    load_models(state, preferred_device)
                 try:
-                    process_project(project, state["model"], state["processor"], state["device"], minio)
+                    process_project(project, state["model"], state["processor"], state["device"], minio,
+                                    landcover=state["landcover"])
                 except torch.cuda.OutOfMemoryError:
                     if state["device"].type != "cuda":
                         raise
                     log.warning("CUDA OOM for project %s; retrying complete atlas on CPU", project_id)
                     release_model(state)
                     cpu = torch.device("cpu")
-                    state["model"], state["processor"] = load_model(MODEL_DIR, cpu)
-                    state["device"] = cpu
-                    process_project(project, state["model"], state["processor"], cpu, minio)
+                    load_models(state, cpu)
+                    process_project(project, state["model"], state["processor"], cpu, minio,
+                                    landcover=state["landcover"])
             except Exception as exc:
                 log.exception("Project atlas processing failed for %s", project_id)
                 mark_project_failed(project_id, f"{type(exc).__name__}: {exc}")

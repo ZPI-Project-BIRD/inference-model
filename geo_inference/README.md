@@ -47,3 +47,32 @@ bucket through `MINIO_SOURCE_BUCKET=features`. The endpoint value must not
 include the URL scheme. If the worker itself runs in Docker, replace the host
 connection values with Docker-reachable hostnames while keeping the bucket
 name unchanged.
+
+## Land cover
+
+Set `LANDCOVER_MODEL_DIR` to a trained land-cover model (the `best_model` folder written by
+`train_model/train_landcover.py`) and the atlas worker also detects forest, water and roads on
+the same project atlas, right after buildings. Leave it unset to detect buildings only.
+The class map is saved as `landcover_classes.tif` next to the atlas under `RESULTS_DIR`.
+
+Vectorization lives in `geometry_landcover.py` (alongside `geometry_paper.py` and
+`geometry_rectangle.py` for buildings): forest and water are smoothed polygons that share
+borders, with road surfaces cut out of forest; roads are centrelines with an estimated width.
+Use `test_model/landcover_inference.py` to try settings on a single atlas without the database.
+
+## Stored detections
+
+Each `geoportal.detections.bounds` row is a JSON object for one detection type:
+
+```json
+{"type": "building", "coordinates": [<polygon>, <polygon>, ...]}
+{"type": "forest",   "coordinates": [<polygon>, ...]}
+{"type": "water",    "coordinates": [<polygon>, ...]}
+{"type": "road",     "coordinates": [<line>, ...], "width_m": [6.5, 4.0, ...]}
+```
+
+`<polygon>` is a GeoJSON polygon coordinate array (a list of rings, each a list of `[x, y]`
+points, exterior ring first); `<line>` is a list of `[x, y]` points along the road centreline.
+`width_m[i]` is the estimated width of line `i` (`null` if unknown). Coordinates are in the
+CRS of the project's canonical source tile. `detections.json` under `RESULTS_DIR` holds the
+same objects as a list. Rows written before this change are plain lists of building polygons.

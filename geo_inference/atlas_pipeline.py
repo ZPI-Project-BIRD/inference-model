@@ -140,6 +140,9 @@ def process_project_atlas(
     atlas_path: Path,
     on_detections=None,
     storage_crs=None,
+    landcover=None,
+    landcover_options=None,
+    on_landcover=None,
 ):
     atlas_info = build_project_atlas(tile_paths, project_area, atlas_path)
     log.info(
@@ -166,6 +169,19 @@ def process_project_atlas(
         on_detections=callback if on_detections is not None else None,
         clip_area=project_area,
     )
+    landcover_layers: dict[str, list] = {}
+    if landcover is not None:
+        from .landcover import detect_landcover
+
+        log.info("Atlas: running land-cover detection")
+        landcover_layers, _ = detect_landcover(
+            atlas_path, landcover, landcover_options, clip_area=project_area, output_dir=args.output,
+        )
+        landcover_layers = {kind: convert(feats) for kind, feats in landcover_layers.items()}
+        if on_landcover is not None:
+            for kind, feats in landcover_layers.items():
+                on_landcover(kind, feats)
+
     if storage_crs is not None:
         features, crs = convert(features), storage_crs
-    return features, crs, atlas_info
+    return features, crs, atlas_info, landcover_layers
