@@ -53,7 +53,7 @@ def _footprint(src, target_crs, transform, width, height) -> Window | None:
     return Window(c0, r0, c1 - c0, r1 - r0) if c1 > c0 and r1 > r0 else None
 
 
-def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path) -> dict[str, Any]:
+def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, margin_m: float = 0.0) -> dict[str, Any]:
     if not tile_paths:
         raise ValueError("Cannot build an atlas without source tiles")
     atlas_path.parent.mkdir(parents=True, exist_ok=True)
@@ -72,6 +72,7 @@ def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path) 
     minx, miny, maxx, maxy = shape(
         transform_geom("EPSG:4326", target_crs, mapping(project_area), precision=-1)
     ).bounds
+    minx, miny, maxx, maxy = minx - margin_m, miny - margin_m, maxx + margin_m, maxy + margin_m
     left, bottom = floor(minx / res) * res, floor(miny / res) * res
     right, top = ceil(maxx / res) * res, ceil(maxy / res) * res
     width, height = int(round((right - left) / res)), int(round((top - bottom) / res))
@@ -144,7 +145,9 @@ def process_project_atlas(
     landcover_options=None,
     on_landcover=None,
 ):
-    atlas_info = build_project_atlas(tile_paths, project_area, atlas_path)
+    atlas_info = build_project_atlas(
+        tile_paths, project_area, atlas_path, margin_m=getattr(args, "edge_margin_m", 0.0),
+    )
     log.info(
         "Atlas ready: %dx%d pixels at %.4fm; running one project-wide inference",
         atlas_info["width"], atlas_info["height"], atlas_info["resolution_m"],
@@ -164,19 +167,28 @@ def process_project_atlas(
     def callback(features):
         on_detections(convert(features))
 
-    features, crs = process_file(
-        atlas_path, model, processor, args, device,
-        on_detections=callback if on_detections is not None else None,
-        clip_area=project_area,
-    )
     landcover_layers: dict[str, list] = {}
+    road_cut = None
     if landcover is not None:
+        from .geometry_landcover import road_bands
         from .landcover import detect_landcover
 
         log.info("Atlas: running land-cover detection")
         landcover_layers, _ = detect_landcover(
             atlas_path, landcover, landcover_options, clip_area=project_area, output_dir=args.output,
         )
+        if getattr(args, "road_cut_buildings", True):
+            roads = [r for r in landcover_layers.get("road", []) if not r.get("bridged_gap")]
+            road_cut = road_bands(roads, margin_m=getattr(args, "building_road_cut_margin_m", 0.0))
+            log.info("Atlas: cutting %d road surfaces out of the building mask", len(road_cut))
+
+    features, crs = process_file(
+        atlas_path, model, processor, args, device,
+        on_detections=callback if on_detections is not None else None,
+        clip_area=project_area,
+        exclude_geoms=road_cut,
+    )
+    if landcover_layers:
         landcover_layers = {kind: convert(feats) for kind, feats in landcover_layers.items()}
         if on_landcover is not None:
             for kind, feats in landcover_layers.items():

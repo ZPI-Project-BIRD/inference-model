@@ -14,7 +14,7 @@ from shapely.ops import unary_union
 
 from .model import iter_predict_raster, to_rgb
 from .geometry_rectangle import (
-    polygon_parts, fill_small_holes, orthogonalize, decompose_building,
+    polygon_parts, fill_small_holes, orthogonalize, decompose_building, parts_for_area,
 )
 from .geometry_paper import regularize_polygon
 from .outputs import save_quicklook, save_results_json
@@ -65,10 +65,17 @@ class _BuildingExtractor:
         for building in polygon_parts(prepared):
             if building.area < args.min_area_m2:
                 continue
+            max_parts = parts_for_area(
+                building.area,
+                args.max_rectangle_parts,
+                large_area_m2=getattr(args, "large_building_area_m2", 2500.0),
+                parts_per_doubling=getattr(args, "rectangle_parts_per_doubling", 2),
+                max_parts=getattr(args, "max_rectangle_parts_limit", 16),
+            )
             decomposition = decompose_building(
                 building,
                 waste_limit=args.max_rectangle_waste,
-                max_parts=args.max_rectangle_parts,
+                max_parts=max_parts,
                 min_part_area=args.min_rectangle_area_m2,
                 snap_distance=getattr(args, "rectangle_snap_distance", 0.5),
                 snap_angle_deg=getattr(args, "rectangle_snap_angle_deg", 8.0),
@@ -150,12 +157,13 @@ class _ClippedSource:
         return self.src.read(indexes=indexes, window=source_window, out_shape=out_shape, resampling=resampling, **kwargs)
 
 
-def _clip_to_area(src, clip_area):
+def _clip_to_area(src, clip_area, margin_m=0.0):
     if clip_area is None:
         return src, None, None
     area = shape(transform_geom(CLIP_AREA_CRS, src.crs, mapping(clip_area.segmentize(0.0005))))
+    work = area.buffer(margin_m, join_style="mitre") if margin_m > 0 else area
     inverse = ~src.transform
-    minx, miny, maxx, maxy = area.bounds
+    minx, miny, maxx, maxy = work.bounds
     cols, rows = zip(*(inverse * xy for xy in
                        [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]))
     c0, c1 = max(0, floor(min(cols))), min(src.width, ceil(max(cols)))
@@ -163,16 +171,19 @@ def _clip_to_area(src, clip_area):
     if c1 <= c0 or r1 <= r0:
         return None, None, None
     view = _ClippedSource(src, Window(c0, r0, c1 - c0, r1 - r0))
-    inside = rasterize([(area, 1)], out_shape=(view.height, view.width),
+    inside = rasterize([(work, 1)], out_shape=(view.height, view.width),
                        transform=view.transform, fill=0, dtype="uint8").astype(bool)
     if not inside.any():
         return None, None, None
     print(f"[DEBUG] Clipped {src.width}x{src.height} sheet to project area: "
           f"window cols {c0}:{c1}, rows {r0}:{r1} ({view.width}x{view.height}); "
           f"{int(inside.sum())} pixels inside", flush=True)
+    t = view.transform
+    view_box = box(t.c, t.f + view.height * t.e, t.c + view.width * t.a, t.f)
+    clip = None if area.contains(view_box) else area
     if inside.all():
-        return view, None, None
-    return view, inside, area
+        return view, None, clip
+    return view, inside, clip
 
 
 def _clip_features(features, area, min_area):
@@ -194,7 +205,32 @@ def _clip_features(features, area, min_area):
     return kept
 
 
-def process_file(path, model, processor, args, device, on_detections=None, clip_area=None):
+def _exclusion_rows(exclude_geoms, transform, width):
+    if not exclude_geoms:
+        return None
+    from shapely import STRtree
+
+    geoms = [g for g in exclude_geoms if g is not None and not g.is_empty]
+    if not geoms:
+        return None
+    tree = STRtree(geoms)
+
+    def rows_mask(y0, y1):
+        x0, top = transform * (0, y0)
+        x1, bottom = transform * (width, y1)
+        strip = box(min(x0, x1), min(top, bottom), max(x0, x1), max(top, bottom))
+        hits = tree.query(strip, predicate="intersects")
+        if not len(hits):
+            return None
+        return rasterize(
+            ((geoms[i], 1) for i in hits), out_shape=(y1 - y0, width),
+            transform=transform * Affine.translation(0, y0), fill=0, dtype="uint8",
+        ).astype(bool)
+
+    return rows_mask
+
+
+def process_file(path, model, processor, args, device, on_detections=None, clip_area=None, exclude_geoms=None):
     total_started = time.perf_counter()
     geometry_mode = getattr(args, "geometry_mode", "rectangles").lower()
     if geometry_mode not in {"paper", "rectangles"}:
@@ -215,7 +251,7 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
                 f"{path} CRS {src.crs} is not projected; reproject to a metric CRS "
                 "before using area/distance thresholds."
             )
-        src, inside, area = _clip_to_area(dataset, clip_area)
+        src, inside, area = _clip_to_area(dataset, clip_area, getattr(args, "edge_margin_m", 0.0))
         if src is None:
             print(f"[DEBUG] {path} does not overlap the clip area; no detections", flush=True)
             return [], dataset.crs
@@ -223,6 +259,8 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
         h, w = src.height, src.width
         prob = np.zeros((h, w), dtype=np.float32)
         consumed = np.zeros((h, w), dtype=bool)
+        exclusion = _exclusion_rows(exclude_geoms, transform, w)
+        excluded_pixels = 0
         pending_start = 0
 
         stage_started = time.perf_counter()
@@ -230,6 +268,11 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
         for y0, y1, rows in iter_predict_raster(src, model, processor, args, device):
             if inside is not None:
                 rows = np.where(inside[y0:y1], rows, 0.0)
+            if exclusion is not None:
+                cut = exclusion(y0, y1)
+                if cut is not None:
+                    excluded_pixels += int(np.count_nonzero(cut & (rows >= args.threshold)))
+                    rows = np.where(cut, 0.0, rows)
             prob[y0:y1] = rows
             at_end = y1 >= h
             geom_started = time.perf_counter()
@@ -268,6 +311,8 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
         print(f"[DEBUG] Stage: inference + streaming geometry finished in "
               f"{time.perf_counter() - stage_started:.1f}s (geometry {geometry_seconds:.1f}s); "
               f"shapes={shape_count}, buildings={len(building_feats)}", flush=True)
+        if exclusion is not None:
+            print(f"[DEBUG] Road cut removed {excluded_pixels} building pixels", flush=True)
         stage_started = time.perf_counter()
         print("[DEBUG] Stage: reading raster and creating RGB preview", flush=True)
         rgb_full = to_rgb(src.read())

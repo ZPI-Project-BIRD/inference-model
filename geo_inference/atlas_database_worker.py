@@ -82,6 +82,10 @@ def make_model_options(output_dir: Path) -> SimpleNamespace:
         geometry_mode=os.getenv("GEOMETRY_MODE", "rectangles"),
         max_rectangle_waste=env_float("MODEL_MAX_RECTANGLE_WASTE", "0.18"),
         max_rectangle_parts=env_int("MODEL_MAX_RECTANGLE_PARTS", "8"),
+        large_building_area_m2=env_float("MODEL_LARGE_BUILDING_AREA_M2", "2500"),
+        rectangle_parts_per_doubling=env_int("MODEL_RECTANGLE_PARTS_PER_DOUBLING", "2"),
+        max_rectangle_parts_limit=env_int("MODEL_MAX_RECTANGLE_PARTS_LIMIT", "16"),
+        edge_margin_m=env_float("MODEL_EDGE_MARGIN_M", "30"),
         min_rectangle_area_m2=env_float("MODEL_MIN_RECTANGLE_AREA_M2", "2.0"),
         rectangle_snap_distance=env_float("MODEL_RECTANGLE_SNAP_DISTANCE", "0.5"),
         rectangle_snap_angle_deg=env_float("MODEL_RECTANGLE_SNAP_ANGLE_DEG", "8.0"),
@@ -91,6 +95,8 @@ def make_model_options(output_dir: Path) -> SimpleNamespace:
         save_probability=env_flag("MODEL_SAVE_PROBABILITY"),
         save_mask=env_flag("MODEL_SAVE_MASK"),
         training_resolution_m=env_float("MODEL_TRAINING_RESOLUTION_M", "0.10"),
+        road_cut_buildings=env_flag("BUILDING_ROAD_CUT", "true"),
+        building_road_cut_margin_m=env_float("BUILDING_ROAD_CUT_MARGIN_M", "0"),
     )
 
 

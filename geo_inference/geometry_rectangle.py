@@ -323,6 +323,19 @@ def _snap_aligned_rectangles(
             snapped.append(rect)
     return snapped
 
+def parts_for_area(
+    area: float,
+    base_parts: int,
+    large_area_m2: float = 2500.0,
+    parts_per_doubling: int = 2,
+    max_parts: int = 16,
+) -> int:
+    if large_area_m2 <= 0 or area < 2 * large_area_m2:
+        return base_parts
+    extra = parts_per_doubling * int(math.floor(math.log2(area / large_area_m2)))
+    return max(base_parts, min(max_parts, base_parts + extra))
+
+
 def decompose_building(
     poly,
     waste_limit: float = 0.15,
