@@ -164,7 +164,7 @@ def _clip_to_area(src, clip_area, margin_m=0.0):
     work = area.buffer(margin_m, join_style="mitre") if margin_m > 0 else area
     inverse = ~src.transform
     minx, miny, maxx, maxy = work.bounds
-    cols, rows = zip(*(inverse * xy for xy in
+    cols, rows = zip(*(inverse @ xy for xy in
                        [(minx, miny), (minx, maxy), (maxx, miny), (maxx, maxy)]))
     c0, c1 = max(0, floor(min(cols))), min(src.width, ceil(max(cols)))
     r0, r1 = max(0, floor(min(rows))), min(src.height, ceil(max(rows)))
@@ -216,15 +216,15 @@ def _exclusion_rows(exclude_geoms, transform, width):
     tree = STRtree(geoms)
 
     def rows_mask(y0, y1):
-        x0, top = transform * (0, y0)
-        x1, bottom = transform * (width, y1)
+        x0, top = transform @ (0, y0)
+        x1, bottom = transform @ (width, y1)
         strip = box(min(x0, x1), min(top, bottom), max(x0, x1), max(top, bottom))
         hits = tree.query(strip, predicate="intersects")
         if not len(hits):
             return None
         return rasterize(
             ((geoms[i], 1) for i in hits), out_shape=(y1 - y0, width),
-            transform=transform * Affine.translation(0, y0), fill=0, dtype="uint8",
+            transform=transform @ Affine.translation(0, y0), fill=0, dtype="uint8",
         ).astype(bool)
 
     return rows_mask
@@ -284,7 +284,7 @@ def process_file(path, model, processor, args, device, on_detections=None, clip_
                     ((g, 1) for g in complete), out_shape=window_mask.shape,
                     fill=0, dtype="uint8",
                 ).astype(bool)
-                wt = transform * Affine.translation(0, pending_start)
+                wt = transform @ Affine.translation(0, pending_start)
                 params = [wt.a, wt.b, wt.d, wt.e, wt.c, wt.f]
                 new_buildings = []
                 for pixel_geom in complete:

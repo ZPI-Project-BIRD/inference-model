@@ -396,7 +396,7 @@ def smooth_path(path, window_px: int):
 
 
 def _to_world(transform, path):
-    return [transform * (c + 0.5, r + 0.5) for r, c in path]
+    return [transform @ (c + 0.5, r + 0.5) for r, c in path]
 
 
 def road_centerlines(road_mask, transform, res, *, simplify_m=1.0, smooth_m=3.0, spur_m=10.0, gap_m=15.0,
@@ -443,7 +443,7 @@ def area_polygons(classes, valid, transform, res, *, min_area_m2=200.0, simplify
         if areas.size * upsample * upsample > max_upsampled_px:
             upsample = 1
         areas, valid = smooth_classes(areas, valid, smooth_m / res, upsample)
-        transform = transform * Affine.scale(1 / upsample)
+        transform = transform @ Affine.scale(1 / upsample)
         res = res / upsample
         min_px = max(1, int(round(min_area_m2 / (res * res))))
         if min_px > 1:

@@ -1,5 +1,6 @@
 requests
 rasterio
+affine>=3.0
 geopandas
 shapely
 pyproj
