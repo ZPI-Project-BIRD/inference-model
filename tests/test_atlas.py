@@ -53,6 +53,19 @@ def test_margin_widens_the_atlas_on_every_side(tmp_path, sheets):
     assert wide["height"] - plain["height"] == pytest.approx(2 * 5 / 0.25, abs=2)
 
 
+def test_atlas_is_never_finer_than_the_model_needs(tmp_path, sheets):
+    info = atlas_pipeline.build_project_atlas(sheets, PROJECT, tmp_path / "atlas.tif", min_resolution_m=0.5)
+    assert info["resolution_m"] == pytest.approx(0.5, rel=1e-3)
+    assert value_at(info["path"], X0 + 20, Y0 + 50) == pytest.approx(200)   # fine sheet, averaged down
+    assert value_at(info["path"], X0 + 80, Y0 + 50) == pytest.approx(100)
+
+
+def test_eight_bit_sheets_give_an_eight_bit_atlas(tmp_path, sheets):
+    info = atlas_pipeline.build_project_atlas(sheets, PROJECT, tmp_path / "atlas.tif")
+    with rasterio.open(info["path"]) as src:
+        assert src.dtypes[0] == "uint8"
+
+
 def test_atlas_refuses_tiles_without_rgb(tmp_path):
     single = tmp_path / "grey.tif"
     with rasterio.open(single, "w", driver="GTiff", width=10, height=10, count=1, dtype="uint8",

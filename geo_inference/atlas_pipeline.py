@@ -22,6 +22,7 @@ from .pipeline import process_file
 
 log = logging.getLogger("geo-inference-atlas")
 BLOCK = 512
+IO_BLOCK = 2048 
 
 
 def _project_utm_crs(project_area) -> CRS:
@@ -41,7 +42,8 @@ def _inspect_tile(path: Path, target_crs: CRS) -> dict[str, Any]:
         pixel_size = (abs(transform.a) * abs(transform.e)) ** 0.5
         if pixel_size <= 0:
             raise ValueError(f"Could not determine pixel resolution for {path}")
-        return {"path": path, "pixel_size_m": pixel_size, "crs": src.crs, "nodata": src.nodata}
+        return {"path": path, "pixel_size_m": pixel_size, "crs": src.crs, "nodata": src.nodata,
+                "dtype": src.dtypes[0]}
 
 
 def _footprint(src, target_crs, transform, width, height) -> Window | None:
@@ -53,7 +55,10 @@ def _footprint(src, target_crs, transform, width, height) -> Window | None:
     return Window(c0, r0, c1 - c0, r1 - r0) if c1 > c0 and r1 > r0 else None
 
 
-def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, margin_m: float = 0.0) -> dict[str, Any]:
+def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, margin_m: float = 0.0,
+                        min_resolution_m: float | None = None) -> dict[str, Any]:
+    """Stitch the tiles into one image. min_resolution_m caps how fine the atlas gets: there is no
+    point building it finer than the model's resolution, which it is resampled to anyway."""
     if not tile_paths:
         raise ValueError("Cannot build an atlas without source tiles")
     atlas_path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,8 +67,11 @@ def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, 
         (_inspect_tile(Path(p), target_crs) for p in tile_paths),
         key=lambda tile: (-tile["pixel_size_m"], tile["path"].name.lower()),
     )
-    res = min(tile["pixel_size_m"] for tile in tiles)
-    log.info("Building project atlas: %d tiles; target CRS=%s; pixel size=%.4fm", len(tiles), target_crs, res)
+    finest = min(tile["pixel_size_m"] for tile in tiles)
+    res = max(finest, min_resolution_m) if min_resolution_m else finest
+    dtype = "uint8" if all(tile["dtype"] == "uint8" for tile in tiles) else "float32"
+    log.info("Building project atlas: %d tiles; target CRS=%s; pixel size=%.4fm (finest tile %.4fm); %s",
+             len(tiles), target_crs, res, finest, dtype)
     for rank, tile in enumerate(tiles, start=1):
         log.info(
             "Atlas priority %d/%d: %s (pixel size %.4fm; crs=%s; nodata=%s)",
@@ -80,9 +88,10 @@ def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, 
         raise ValueError("The project atlas is empty; the project area has no extent")
     transform = from_origin(left, top, res, res)
     profile = {
-        "driver": "GTiff", "width": width, "height": height, "count": 3, "dtype": "float32",
-        "crs": target_crs, "transform": transform, "nodata": 0, "compress": "deflate",
-        "predictor": 3, "tiled": True, "blockxsize": BLOCK, "blockysize": BLOCK, "BIGTIFF": "IF_SAFER",
+        "driver": "GTiff", "width": width, "height": height, "count": 3, "dtype": dtype,
+        "crs": target_crs, "transform": transform, "nodata": 0, "compress": "deflate", "zlevel": 1,
+        "predictor": 2 if dtype == "uint8" else 3, "tiled": True, "blockxsize": BLOCK, "blockysize": BLOCK,
+        "BIGTIFF": "IF_SAFER",
     }
     empty = 0
     with rasterio.Env(GDAL_NUM_THREADS="ALL_CPUS"), ExitStack() as stack:
@@ -98,25 +107,28 @@ def build_project_atlas(tile_paths: list[Path], project_area, atlas_path: Path, 
                     tuple(round(v, 6) for v in project_area.bounds),
                 )
                 continue
+            downsampling = tile["pixel_size_m"] < 0.75 * res
             options = {
                 "crs": target_crs, "transform": transform, "width": width, "height": height,
-                "resampling": Resampling.bilinear, "dtype": "float32",
+                "resampling": Resampling.average if downsampling else Resampling.bilinear,
+                "dtype": dtype, "nodata": 0,     # anything outside the tile's imagery comes back as 0
             }
             if src.nodata is None and ColorInterp.alpha not in src.colorinterp:
-                options.update(src_nodata=0, nodata=0, UNIFIED_SRC_NODATA="YES")
+                options.update(src_nodata=0, UNIFIED_SRC_NODATA="YES")
             layers.append((stack.enter_context(WarpedVRT(src, **options)), footprint))
         if not layers:
             raise ValueError("The project atlas is empty; none of the source tiles overlap it")
         with rasterio.open(atlas_path, "w", **profile) as dst:
-            for row in range(0, height, BLOCK):
-                for col in range(0, width, BLOCK):
-                    block = Window(col, row, min(BLOCK, width - col), min(BLOCK, height - row))
-                    out = np.zeros((3, block.height, block.width), dtype="float32")
+            for row in range(0, height, IO_BLOCK):
+                for col in range(0, width, IO_BLOCK):
+                    block = Window(col, row, min(IO_BLOCK, width - col), min(IO_BLOCK, height - row))
+                    out = np.zeros((3, block.height, block.width), dtype=dtype)
                     for vrt, footprint in layers:
                         if intersect(footprint, block):
-                            valid = vrt.dataset_mask(window=block) >= 128
+                            data = vrt.read([1, 2, 3], window=block)
+                            valid = (data != 0).any(axis=0)
                             if valid.any():
-                                np.copyto(out, vrt.read([1, 2, 3], window=block), where=valid)
+                                np.copyto(out, data, where=valid)
                     empty += int(np.count_nonzero(np.all(out == 0, axis=0)))
                     dst.write(out, window=block)
             dst.descriptions = ("red_or_band_1", "green_or_band_2", "blue_or_band_3")
@@ -147,6 +159,7 @@ def process_project_atlas(
 ):
     atlas_info = build_project_atlas(
         tile_paths, project_area, atlas_path, margin_m=getattr(args, "edge_margin_m", 0.0),
+        min_resolution_m=getattr(args, "training_resolution_m", None),
     )
     log.info(
         "Atlas ready: %dx%d pixels at %.4fm; running one project-wide inference",
