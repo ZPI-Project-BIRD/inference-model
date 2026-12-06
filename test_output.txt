@@ -1,0 +1,107 @@
+(.venv) mcantek@chronosserver /h/U/inference-model (main)> .venv/bin/pytest
+                                                           .venv/bin/pytest -m speed -s
+======================================================================================================================= test session starts =======================================================================================================================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /hdd1/Uni/inference-model
+configfile: pytest.ini
+testpaths: tests
+plugins: anyio-4.15.1
+collected 76 items / 3 deselected / 73 selected                                                                                                                                                                                                                   
+
+tests/test_atlas.py .........                                                                                                                                                                                                                               [ 12%]
+tests/test_building_pipeline.py ........                                                                                                                                                                                                                    [ 23%]
+tests/test_landcover_inference.py ........                                                                                                                                                                                                                  [ 34%]
+tests/test_landcover_raster.py ..................                                                                                                                                                                                                           [ 58%]
+tests/test_landcover_vectors.py .......                                                                                                                                                                                                                     [ 68%]
+tests/test_rectangles.py .............                                                                                                                                                                                                                      [ 86%]
+tests/test_worker_format.py ..........                                                                                                                                                                                                                      [100%]
+
+================================================================================================================ 73 passed, 3 deselected in 13.22s ================================================================================================================
+======================================================================================================================= test session starts =======================================================================================================================
+platform linux -- Python 3.12.3, pytest-9.2.0, pluggy-1.7.0
+rootdir: /hdd1/Uni/inference-model
+configfile: pytest.ini
+testpaths: tests
+plugins: anyio-4.15.1
+collected 76 items / 73 deselected / 3 selected                                                                                                                                                                                                                   
+
+Loading weights: 100%|███████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 1172/1172 [00:01<00:00, 761.52it/s]
+Loading weights: 100%|█████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████████| 644/644 [00:01<00:00, 588.93it/s]
+  land cover: 615x476 @ 0.250 m -> 308x238 @ 0.5 m
+  land-cover intensity: uint8 passthrough
+  land-cover inference 1/1 tiles
+  land cover: forest 1, water 0, road 4
+
+[DEBUG] Processing /tmp/pytest-of-mcantek/pytest-1/warmup0/atlas.tif; geometry_mode=rectangles
+[DEBUG] Clipped 615x476 sheet to project area: window cols 0:615, rows 0:476 (615x476); 292740 pixels inside
+[DEBUG] Stage: streaming model inference starting
+  12 tiles to infer
+  Inference 12/12
+[DEBUG] Stage: inference + streaming geometry finished in 1.8s (geometry 0.0s); shapes=2, buildings=2
+[DEBUG] Road cut removed 0 building pixels
+[DEBUG] Stage: reading raster and creating RGB preview
+[DEBUG] Stage: RGB preview ready in 0.0s; shape=(476, 615, 3)
+[DEBUG] Mask: 3900/292740 positive pixels
+  Geometry mode: rectangles; building outlines: 2; rectangle-derived parts: 2 -> /tmp/pytest-of-mcantek/pytest-1/warmup0/atlas_buildings.gpkg
+[DEBUG] Pipeline completed in 2.4s
+  land cover: 2024x1586 @ 0.250 m -> 1013x794 @ 0.5 m
+  land-cover intensity: uint8 passthrough
+  land-cover inference 6/6 tiles
+  land cover: forest 0, water 0, road 34
+
+[DEBUG] Processing /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t0/atlas.tif; geometry_mode=rectangles
+[DEBUG] Clipped 2024x1586 sheet to project area: window cols 0:2024, rows 0:1586 (2024x1586); 3210064 pixels inside
+[DEBUG] Stage: streaming model inference starting
+  108 tiles to infer
+  Inference 108/108
+[DEBUG] Stage: inference + streaming geometry finished in 3.9s (geometry 0.4s); shapes=76, buildings=73
+[DEBUG] Road cut removed 2727 building pixels
+[DEBUG] Stage: reading raster and creating RGB preview
+[DEBUG] Stage: RGB preview ready in 0.0s; shape=(1586, 2024, 3)
+[DEBUG] Mask: 452610/3210064 positive pixels
+  Geometry mode: rectangles; building outlines: 73; rectangle-derived parts: 73 -> /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t0/atlas_buildings.gpkg
+[DEBUG] Pipeline completed in 4.6s
+
+  typical (0.15 km², 25 cm): 5.5s of 15s (atlas 0.1s, land cover 0.8s, buildings 4.6s, other 0.0s); 73 buildings, 0 forest, 0 water, 34 road; atlas 2024x1586 @ 0.25 m
+.  land cover: 7802x5285 @ 0.100 m -> 1560x1057 @ 0.5 m
+  land-cover intensity: uint8 passthrough
+  land-cover inference 12/12 tiles
+  land cover: forest 6, water 2, road 185
+
+[DEBUG] Processing /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t1/atlas.tif; geometry_mode=rectangles
+[DEBUG] Clipped 7802x5285 sheet to project area: window cols 0:7802, rows 0:5285 (7802x5285); 41217231 pixels inside
+[DEBUG] Stage: streaming model inference starting
+  216 tiles to infer
+  Inference 216/216
+[DEBUG] Stage: inference + streaming geometry finished in 8.9s (geometry 2.1s); shapes=53, buildings=51
+[DEBUG] Road cut removed 1263 building pixels
+[DEBUG] Stage: reading raster and creating RGB preview
+[DEBUG] Stage: RGB preview ready in 0.0s; shape=(5285, 7802, 3)
+[DEBUG] Mask: 7467050/41233570 positive pixels
+  Geometry mode: rectangles; building outlines: 51; rectangle-derived parts: 51 -> /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t1/atlas_buildings.gpkg
+[DEBUG] Pipeline completed in 10.1s
+
+  high-res (0.34 km², 5 cm): 14.0s of 30s (atlas 1.8s, land cover 2.1s, buildings 10.1s, other 0.0s); 51 buildings, 6 forest, 2 water, 185 road; atlas 7802x5285 @ 0.10 m
+.  land cover: 6111x4370 @ 0.250 m -> 3056x2185 @ 0.5 m
+  land-cover intensity: uint8 passthrough
+[W1206 14:00:02.742622710 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 1610612736 bytes (free: 887750656, total: 8181252096).
+  land-cover inference 48/48 tiles
+  land cover: forest 14, water 4, road 176
+
+[DEBUG] Processing /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t2/atlas.tif; geometry_mode=rectangles
+[DEBUG] Clipped 6111x4370 sheet to project area: window cols 0:6111, rows 0:4370 (6111x4370); 26705070 pixels inside
+[DEBUG] Stage: streaming model inference starting
+  850 tiles to infer
+  Inference 850/850
+[DEBUG] Stage: inference + streaming geometry finished in 28.2s (geometry 0.9s); shapes=190, buildings=178
+[DEBUG] Road cut removed 598 building pixels
+[DEBUG] Stage: reading raster and creating RGB preview
+[DEBUG] Stage: RGB preview ready in 0.0s; shape=(4370, 6111, 3)
+[DEBUG] Mask: 639888/26705070 positive pixels
+  Geometry mode: rectangles; building outlines: 178; rectangle-derived parts: 178 -> /tmp/pytest-of-mcantek/pytest-1/test_project_is_processed_in_t2/atlas_buildings.gpkg
+[DEBUG] Pipeline completed in 29.1s
+
+  largest (1.5 km², 25 cm): 36.6s of 45s (atlas 0.7s, land cover 6.7s, buildings 29.1s, other 0.0s); 178 buildings, 14 forest, 4 water, 176 road; atlas 6111x4370 @ 0.25 m
+.
+
+=========================================================================================================== 3 passed, 73 deselected in 86.85s (0:01:26) ===========================================================================================================
